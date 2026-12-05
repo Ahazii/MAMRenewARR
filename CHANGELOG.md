@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-05
+
+- Added Hotio qBittorrent support while retaining the Binhex default.
+- Verified the configured container, tunnel and listener before MAM updates. Removed sudo, cookie previews, raw tracker replies and the host fallback for VPN IP detection.
+
 ## [Latest] - 2025-10-24
 
 ### Added

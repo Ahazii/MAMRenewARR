@@ -1,4 +1,5 @@
 from flask import Flask, render_template, jsonify, request, redirect, url_for, send_from_directory
+import qb_vpn
 import os
 import json
 import requests
@@ -451,105 +452,12 @@ def api_get_ips():
         ext_ip = "Error"
         debug_info.append(f"External IP Error: {e}")
     
-    # 2. Get VPN IP - Enhanced debugging
-    vpn_ip = "Not Found"
-    debug_info.append("=== VPN IP Detection Debug ===")
-    
-    # Method 1: Try to read from mounted log/text file
-    logpath = settings.get('qbittorrentvpn_logpath', '/app/shared/qbittorrent-logs/qbittorrent.log')
-    debug_info.append(f"Configured log path: {logpath}")
-    debug_info.append(f"File exists: {os.path.exists(logpath)}")
-    
-    if os.path.exists(logpath):
-        try:
-            debug_info.append(f"File size: {os.path.getsize(logpath)} bytes")
-            with open(logpath, 'r', encoding='utf-8', errors='ignore') as f:
-                lines = f.readlines()
-            
-            debug_info.append(f"Total lines in file: {len(lines)}")
-            
-            # Multiple search patterns for different log formats
-            patterns = [
-                # qBittorrent VPN log pattern
-                re.compile(r'Detected external IP\. IP:\s*"?([0-9]{1,3}(?:\.[0-9]{1,3}){3})"?'),
-                # Alternative patterns for VPN IP
-                re.compile(r'VPN IP:\s*([0-9]{1,3}(?:\.[0-9]{1,3}){3})'),
-                re.compile(r'Current IP:\s*([0-9]{1,3}(?:\.[0-9]{1,3}){3})'),
-                re.compile(r'Public IP:\s*([0-9]{1,3}(?:\.[0-9]{1,3}){3})'),
-                # Generic IP pattern (last resort)
-                re.compile(r'([0-9]{1,3}(?:\.[0-9]{1,3}){3})')
-            ]
-            
-            # Search from the end for the most recent IP
-            search_lines = lines[-500:] if len(lines) > 500 else lines
-            debug_info.append(f"Searching last {len(search_lines)} lines")
-            
-            found_ips = []
-            for i, pattern in enumerate(patterns):
-                for line_idx, line in enumerate(reversed(search_lines)):
-                    m = pattern.search(line)
-                    if m:
-                        candidate_ip = m.group(1)
-                        # Skip localhost and internal IPs for most patterns
-                        if i < len(patterns) - 1:  # For specific patterns, be picky
-                            if not (candidate_ip.startswith('127.') or 
-                                   candidate_ip.startswith('192.168.') or 
-                                   candidate_ip.startswith('10.') or 
-                                   candidate_ip.startswith('172.')):
-                                found_ips.append((candidate_ip, f"Pattern {i+1}", line.strip()))
-                        else:  # For generic pattern, accept any IP
-                            found_ips.append((candidate_ip, f"Pattern {i+1}", line.strip()))
-                        
-                        if len(found_ips) >= 5:  # Limit results
-                            break
-                if found_ips:
-                    break
-            
-            if found_ips:
-                vpn_ip = found_ips[0][0]  # Use the first (most recent) match
-                debug_info.append(f"Found IPs: {found_ips[:3]}")
-            else:
-                debug_info.append("No IP patterns matched")
-                # Show last few lines for debugging
-                debug_info.append("Last 3 lines:")
-                for line in search_lines[-3:]:
-                    debug_info.append(f"  {line.strip()}")
-                    
-        except Exception as e:
-            error_msg = f"Error reading log file {logpath}: {e}"
-            print(error_msg)
-            debug_info.append(error_msg)
-    else:
-        # List what files/directories are available for debugging
-        try:
-            parent_dir = os.path.dirname(logpath)
-            if os.path.exists(parent_dir):
-                files = os.listdir(parent_dir)
-                debug_info.append(f"Files in {parent_dir}: {files[:10]}")
-            else:
-                debug_info.append(f"Parent directory {parent_dir} does not exist")
-                # Try to find any mounted volumes
-                if os.path.exists('/app'):
-                    app_contents = os.listdir('/app')
-                    debug_info.append(f"Contents of /app: {app_contents}")
-        except Exception as e:
-            debug_info.append(f"Error listing directory: {e}")
-
-    # Method 2: Only use API fallback if explicitly enabled or no file found
-    if vpn_ip == "Not Found" and not os.path.exists(logpath):
-        debug_info.append("Falling back to API detection (file not found)")
-        try:
-            vpn_response = requests.get('https://ipinfo.io/json', timeout=5)
-            if vpn_response.status_code == 200:
-                data = vpn_response.json()
-                if 'ip' in data:
-                    vpn_ip = data['ip']
-                    debug_info.append(f"API returned: {vpn_ip}")
-        except Exception as e:
-            debug_info.append(f"API fallback error: {e}")
-    
-    # Print debug info to container logs
-    print("\n".join(debug_info))
+    try:
+        vpn_ip = qb_vpn.vpn_address(settings)
+        debug_info.append("Verified the current qBittorrent WireGuard address.")
+    except qb_vpn.VpnError as exc:
+        vpn_ip = "Not Found"
+        debug_info.append(str(exc))
     
     return jsonify({
         'external_ip': ext_ip, 
@@ -1360,7 +1268,6 @@ def create_session_cookie(cookie_type, ip_address, use_asn, allow_dynamic_seedbo
             return {
                 'success': True, 
                 'message': f'Successfully created {cookie_type} session cookie',
-                'cookie': cookie_value[:50] + '...' if len(cookie_value) > 50 else cookie_value,  # Truncated for display
                 'debug_info': debug_info
             }
             
@@ -1449,21 +1356,10 @@ def api_create_qbittorrent_cookie():
     log_info("Create qBittorrent Session Cookie request started")
     
     try:
-        # Get VPN IP by calling the existing get_ips endpoint
-        from flask import current_app
-        with current_app.test_client() as client:
-            ip_response = client.get('/api/get_ips')
-            ip_data = ip_response.get_json()
-        
-        if not ip_data or ip_data.get('vpn_ip') == 'Not Found':
-            return jsonify({
-                'success': False,
-                'message': 'VPN IP not found. Please click "Get IPs" first to detect the VPN IP address.',
-                'debug_info': ['VPN IP detection failed or not run yet']
-            })
-        
-        vpn_ip = ip_data.get('vpn_ip')
-        debug_info = [f"Using VPN IP from Get IPs: {vpn_ip}"]
+        try:
+            vpn_ip = qb_vpn.vpn_address(load_settings())
+        except qb_vpn.VpnError as exc:
+            return jsonify(success=False, message=str(exc), debug_info=[])
         
         # Create qBittorrent session cookie
         result = create_session_cookie(
@@ -1522,291 +1418,35 @@ qbittorrent_container_connected = False
 
 @app.route('/api/qbittorrent_login', methods=['POST'])
 def api_qbittorrent_login():
-    """Connect to qBittorrent container console"""
-    log_info("qBittorrent Login request started")
-    debug_info = []
-    
+    """Verify the configured client without sending a tracker request."""
+    global qbittorrent_container_connected
+    qbittorrent_container_connected = False
     try:
-        import subprocess
-        global qbittorrent_container_connected
-        
-        debug_info.append("Attempting to connect to binhex-qbittorrentvpn container")
-        
-        # Test if container exists and is running
-        try:
-            result = subprocess.run(
-                ['docker', 'ps', '--filter', 'name=binhex-qbittorrentvpn', '--format', '{{.Names}}']
-                , capture_output=True, text=True, timeout=10
-            )
-            
-            if result.returncode != 0:
-                debug_info.append(f"Docker ps command failed: {result.stderr}")
-                log_info(f"Docker ps command failed: {result.stderr}")
-                return jsonify({
-                    'success': False,
-                    'message': 'Failed to check Docker container status',
-                    'debug_info': debug_info
-                })
-            
-            container_list = result.stdout.strip().split('\n')
-            debug_info.append(f"Found containers: {container_list}")
-            
-            if not any('binhex-qbittorrentvpn' in name for name in container_list if name):
-                debug_info.append("binhex-qbittorrentvpn container not found or not running")
-                log_info("binhex-qbittorrentvpn container not found or not running")
-                return jsonify({
-                    'success': False,
-                    'message': 'binhex-qbittorrentvpn container not found or not running',
-                    'debug_info': debug_info
-                })
-                
-        except subprocess.TimeoutExpired:
-            debug_info.append("Docker command timed out")
-            return jsonify({
-                'success': False,
-                'message': 'Docker command timed out',
-                'debug_info': debug_info
-            })
-        except Exception as e:
-            debug_info.append(f"Error checking container status: {str(e)}")
-            return jsonify({
-                'success': False,
-                'message': f'Error checking container status: {str(e)}',
-                'debug_info': debug_info
-            })
-        
-        # Test basic command execution in container
-        try:
-            test_result = subprocess.run(
-                ['docker', 'exec', 'binhex-qbittorrentvpn', 'echo', 'test-connection'],
-                capture_output=True, text=True, timeout=15
-            )
-            
-            if test_result.returncode == 0:
-                qbittorrent_container_connected = True
-                debug_info.append("Successfully connected to container")
-                debug_info.append(f"Test command output: {test_result.stdout.strip()}")
-                log_info("Successfully connected to binhex-qbittorrentvpn container")
-                
-                return jsonify({
-                    'success': True,
-                    'message': 'Successfully connected to qBittorrent container console',
-                    'debug_info': debug_info
-                })
-            else:
-                debug_info.append(f"Test command failed: {test_result.stderr}")
-                log_info(f"Container connection test failed: {test_result.stderr}")
-                return jsonify({
-                    'success': False,
-                    'message': f'Container connection test failed: {test_result.stderr}',
-                    'debug_info': debug_info
-                })
-                
-        except subprocess.TimeoutExpired:
-            debug_info.append("Container connection test timed out")
-            return jsonify({
-                'success': False,
-                'message': 'Container connection test timed out',
-                'debug_info': debug_info
-            })
-            
-    except Exception as e:
-        debug_info.append(f"Unexpected error: {str(e)}")
-        log_info(f"qBittorrent login error: {str(e)}")
-        return jsonify({
-            'success': False,
-            'message': f'Connection error: {str(e)}',
-            'debug_info': debug_info
-        })
+        qb_vpn.ready(load_settings())
+    except qb_vpn.VpnError as exc:
+        return jsonify(success=False, message=str(exc), debug_info=[])
+    qbittorrent_container_connected = True
+    return jsonify(success=True, message='Verified qBittorrent and its WireGuard listener.', debug_info=[])
+
 
 def _qbittorrent_send_cookie_internal(mode='Advanced Mode'):
-    """Internal function to send qBittorrent cookie - can be called from anywhere"""
-    log_info("qBittorrent Send Cookie request started")
-    debug_info = []
-    
-    # Check if we're in timer context
-    if hasattr(execution_context, 'mode') and execution_context.mode == 'Timer':
+    """Use the same checks for the advanced controls and the scheduled workflow."""
+    if not qbittorrent_container_connected:
+        return jsonify(success=False, message='Log into qBittorrent first.', debug_info=[])
+    if getattr(execution_context, 'mode', None) == 'Timer':
         mode = 'Timer'
-    
     try:
-        import subprocess
-        global qbittorrent_container_connected
-        
-        # Check if we have a connection
-        if not qbittorrent_container_connected:
-            debug_info.append("No active container connection - please login first")
-            return jsonify({
-                'success': False,
-                'message': 'No active container connection. Please click "Log into qBittorrent" first.',
-                'debug_info': debug_info
-            })
-        
-        # Get qBittorrent cookie from settings
-        settings = load_settings()
-        qb_cookie = settings.get('qbittorrent_session_cookie')
-        
-        if not qb_cookie or qb_cookie == '0':
-            debug_info.append("No qBittorrent cookie found or cookie is cleared")
-            log_info("No qBittorrent cookie found - user needs to create one in Step 2")
-            return jsonify({
-                'success': False,
-                'message': 'No qBittorrent cookie found. Please create a qBittorrent session in Step 2 first.',
-                'debug_info': debug_info
-            })
-        
-        debug_info.append(f"Using qBittorrent cookie (length: {len(qb_cookie)} chars)")
-        debug_info.append(f"Cookie preview: {qb_cookie[:50]}...")
-        log_debug(f"Executing curl command with cookie in binhex-qbittorrentvpn container")
-        
-        # Build the curl command
-        curl_command = [
-            'docker', 'exec', 'binhex-qbittorrentvpn',
-            'sudo', 'curl', '-c', '/path/docker/persists/mam.cookies',
-            '-b', f'mam_id={qb_cookie}',
-            'https://t.myanonamouse.net/json/dynamicSeedbox.php'
-        ]
-        
-        debug_info.append("Executing curl command in container...")
-        debug_info.append(f"Command: {' '.join(curl_command[:8])}... [cookie hidden]")
-        log_info("Executing MAM dynamic seedbox curl command in qBittorrent container")
-        
-        try:
-            result = subprocess.run(
-                curl_command,
-                capture_output=True, text=True, timeout=30
-            )
-            
-            debug_info.append(f"Command exit code: {result.returncode}")
-            debug_info.append(f"Command stdout: {result.stdout}")
-            if result.stderr:
-                debug_info.append(f"Command stderr: {result.stderr}")
-            
-            log_debug(f"Curl command completed with exit code: {result.returncode}")
-            log_debug(f"Curl response: {result.stdout}")
-            
-            if result.returncode == 0:
-                # Parse the response to check for success
-                response_text = result.stdout.strip()
-                debug_info.append(f"Full response: {response_text}")
-                
-                # Extract JSON from response
-                json_start = response_text.find('{')
-                json_data = None
-                if json_start != -1:
-                    json_part = response_text[json_start:]
-                    # Find the end of JSON
-                    json_end = json_part.find('}') + 1
-                    if json_end > 0:
-                        clean_json = json_part[:json_end]
-                        debug_info.append(f"Extracted JSON: {clean_json}")
-                        try:
-                            json_data = json.loads(clean_json)
-                        except json.JSONDecodeError:
-                            debug_info.append("Failed to parse JSON response")
-                
-                # Check for success
-                if '{"Success":true' in response_text or (json_data and json_data.get('Success') == True):
-                    debug_info.append('SUCCESS: Found {"Success":true in response')
-                    log_info("✓ Successfully secured qBittorrent session with MAM")
-                    
-                    # Save push status to settings for footer display
-                    settings['last_mam_push_status'] = 'success'
-                    settings['last_mam_push_mode'] = mode  # Use the mode parameter
-                    settings['last_mam_push_time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                    save_settings(settings)
-                    
-                    return jsonify({
-                        'success': True,
-                        'message': 'Successfully secured qBittorrent session with MAM',
-                        'response': response_text,
-                        'debug_info': debug_info
-                    })
-                # Check for rate limit message
-                elif 'Last change too recent' in response_text or (json_data and json_data.get('msg') == 'Last change too recent'):
-                    debug_info.append('RATE LIMIT: MAM reports last change too recent')
-                    log_warning(f"MAM rate limit hit: {response_text}")
-                    
-                    # Save failure status
-                    settings['last_mam_push_status'] = 'failed'
-                    settings['last_mam_push_mode'] = mode
-                    settings['last_mam_push_time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                    save_settings(settings)
-                    
-                    return jsonify({
-                        'success': False,
-                        'message': 'MAM rate limit: Last change too recent. Please wait before trying again.',
-                        'response': response_text,
-                        'debug_info': debug_info
-                    })
-                else:
-                    debug_info.append('FAILURE: Did not find {"Success":true in response')
-                    log_error(f"qBittorrent session setup failed - unexpected response: {response_text}")
-                    
-                    # Try to extract error message from JSON
-                    error_msg = 'Session setup failed - unexpected response from MAM'
-                    if json_data and json_data.get('msg'):
-                        error_msg = f"MAM error: {json_data.get('msg')}"
-                    
-                    # Save failure status
-                    settings['last_mam_push_status'] = 'failed'
-                    settings['last_mam_push_mode'] = mode
-                    settings['last_mam_push_time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                    save_settings(settings)
-                    
-                    return jsonify({
-                        'success': False,
-                        'message': error_msg,
-                        'response': response_text,
-                        'debug_info': debug_info
-                    })
-            else:
-                debug_info.append(f"Curl command failed with exit code: {result.returncode}")
-                log_error(f"Curl command failed: {result.stderr}")
-                
-                # Save failure status
-                settings['last_mam_push_status'] = 'failed'
-                settings['last_mam_push_mode'] = mode
-                settings['last_mam_push_time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                save_settings(settings)
-                
-                return jsonify({
-                    'success': False,
-                    'message': f'Curl command failed: {result.stderr}',
-                    'debug_info': debug_info
-                })
-                
-        except subprocess.TimeoutExpired:
-            debug_info.append("Curl command timed out after 30 seconds")
-            log_error("Curl command timed out")
-            
-            # Save failure status
-            settings['last_mam_push_status'] = 'failed'
-            settings['last_mam_push_mode'] = mode
-            settings['last_mam_push_time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            save_settings(settings)
-            
-            return jsonify({
-                'success': False,
-                'message': 'Curl command timed out after 30 seconds',
-                'debug_info': debug_info
-            })
-            
-    except Exception as e:
-        debug_info.append(f"Unexpected error: {str(e)}")
-        log_info(f"qBittorrent send cookie error: {str(e)}")
-        
-        # Save failure status
-        settings = load_settings()
-        settings['last_mam_push_status'] = 'failed'
-        settings['last_mam_push_mode'] = mode
-        settings['last_mam_push_time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        save_settings(settings)
-        
-        return jsonify({
-            'success': False,
-            'message': f'Send cookie error: {str(e)}',
-            'debug_info': debug_info
-        })
+        qb_vpn.send_cookie(load_settings())
+        success, message = True, 'MAM confirmed the qBittorrent seedbox update.'
+    except qb_vpn.VpnError as exc:
+        success, message = False, str(exc)
+    (log_info if success else log_warning)(message)
+    settings = load_settings()
+    settings.update(last_mam_push_status='success' if success else 'failed',
+                    last_mam_push_mode=mode,
+                    last_mam_push_time=datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+    save_settings(settings)
+    return jsonify(success=success, message=message, debug_info=[])
 
 @app.route('/api/qbittorrent_send_cookie', methods=['POST'])
 def api_qbittorrent_send_cookie():
@@ -1832,7 +1472,7 @@ def api_qbittorrent_logout():
         if qbittorrent_container_connected:
             qbittorrent_container_connected = False
             debug_info.append("Disconnected from container console")
-            log_info("Disconnected from binhex-qbittorrentvpn container console")
+            log_info("Disconnected from the configured qBittorrent container")
             
             return jsonify({
                 'success': True,
@@ -1858,7 +1498,7 @@ def api_qbittorrent_logout():
 
 @app.route('/api/restart_qbittorrent_container', methods=['POST'])
 def api_restart_qbittorrent_container():
-    """Restart the binhex-qbittorrentvpn Docker container"""
+    """Restart the configured qBittorrent container and verify its VPN."""
     log_info("Restart qBittorrent Container request started")
     status_updates = []
     
@@ -1867,7 +1507,7 @@ def api_restart_qbittorrent_container():
         
         # Get settings
         settings = load_settings()
-        container_name = settings.get('qbittorrentvpn_container', 'binhex-qbittorrentvpn')
+        container_name = qb_vpn.target(settings)
         qbittorrent_url = settings.get('qbittorrent_url', '')
         restart_delay = int(settings.get('qbittorrent_restart_delay', 120))
         
@@ -1907,7 +1547,7 @@ def api_restart_qbittorrent_container():
                 })
             
             container_list = result.stdout.strip().split('\n')
-            if not any(container_name in name for name in container_list if name):
+            if container_name not in container_list:
                 status_updates.append(f"Container '{container_name}' not found")
                 log_info(f"Container '{container_name}' not found")
                 return jsonify({
@@ -1966,13 +1606,14 @@ def api_restart_qbittorrent_container():
         while time.time() - start_time < restart_delay:
             try:
                 response = requests.get(qbittorrent_url, timeout=5)
-                if response.status_code in [200, 401, 403]:  # Any of these means it's up
+                if response.status_code in [200, 401, 403]:
+                    qb_vpn.ready(settings)
                     container_up = True
                     elapsed = int(time.time() - start_time)
                     status_updates.append(f"Container is UP after {elapsed} seconds")
                     log_info(f"Container became accessible after {elapsed} seconds")
                     break
-            except requests.exceptions.RequestException:
+            except (requests.exceptions.RequestException, qb_vpn.VpnError):
                 pass  # Not up yet, continue waiting
             
             time.sleep(2)  # Wait 2 seconds between checks
@@ -2063,12 +1704,13 @@ def api_restart_qbittorrent_container():
                 try:
                     response = requests.get(qbittorrent_url, timeout=5)
                     if response.status_code in [200, 401, 403]:
+                        qb_vpn.ready(settings)
                         container_up = True
                         elapsed = int(time.time() - start_time)
                         status_updates.append(f"Container is UP after {elapsed} seconds")
                         log_info(f"Container became accessible after {elapsed} seconds (fallback)")
                         break
-                except requests.exceptions.RequestException:
+                except (requests.exceptions.RequestException, qb_vpn.VpnError):
                     pass
                 
                 time.sleep(2)
@@ -2641,7 +2283,7 @@ def api_fix_myanonamouse():
         try:
             response = api_get_ips()
             data = response.get_json()
-            if data.get('external_ip') and data.get('vpn_ip'):
+            if data.get('external_ip') and data.get('vpn_ip') not in (None, '', 'Not Found'):
                 steps.append({'name': 'Get IPs', 'status': 'SUCCESS', 'message': f"External: {data['external_ip']}, VPN: {data['vpn_ip']}"})
                 log_info(f"✓ Get IPs: External={data['external_ip']}, VPN={data['vpn_ip']}")
             else:
@@ -2795,7 +2437,7 @@ def api_fix_prowlarr():
         try:
             response = api_get_ips()
             data = response.get_json()
-            if data.get('external_ip') and data.get('vpn_ip'):
+            if data.get('external_ip') and data.get('vpn_ip') not in (None, '', 'Not Found'):
                 steps.append({'name': 'Get IPs', 'status': 'SUCCESS', 'message': f"External: {data['external_ip']}, VPN: {data['vpn_ip']}"})
                 log_info(f"✓ Get IPs: External={data['external_ip']}, VPN={data['vpn_ip']}")
             else:
@@ -2954,7 +2596,7 @@ def api_fix_all():
         try:
             response = api_get_ips()
             data = response.get_json()
-            if data.get('external_ip') and data.get('vpn_ip'):
+            if data.get('external_ip') and data.get('vpn_ip') not in (None, '', 'Not Found'):
                 steps.append({'name': 'Get IPs', 'status': 'SUCCESS', 'message': f"External: {data['external_ip']}, VPN: {data['vpn_ip']}"})
                 log_info(f"✓ Get IPs: External={data['external_ip']}, VPN={data['vpn_ip']}")
             else:

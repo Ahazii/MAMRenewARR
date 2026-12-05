@@ -88,7 +88,7 @@ docker run -d --name mamrenewarr \
 ## Requirements
 
 - Docker with socket access (`/var/run/docker.sock`)
-- `binhex-qbittorrentvpn` container (for qBittorrent)
+- A WireGuard-enabled qBittorrent container. Use the exact Docker name in Config. The default remains `binhex-qbittorrentvpn`. For Hotio, see [the deployment guide](DEPLOYMENT.md#hotio-qbittorrent).
 - Port 5000 available (or custom via `-e PORT=XXXX`)
 - MyAnonamouse account with credentials
 

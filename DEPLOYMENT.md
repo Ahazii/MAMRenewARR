@@ -3,8 +3,18 @@
 ## Requirements
 
 - Docker with socket access: `/var/run/docker.sock` (for container communication)
-- `binhex-qbittorrentvpn` container running
+- A running Binhex or Hotio qBittorrent container with WireGuard on `wg0`.
 - Port 5000 available (or custom via `PORT` env var)
+
+## Hotio qBittorrent
+
+In Config, enter the exact container name (for example `hotio-qbittorrent`), its web URL and an adequate restart delay. Bind qBittorrent to `wg0`. Enable Hotio VPN and automatic port forwarding for PIA. If using the example mounts below, replace the source of the read-only log mount with the new profile's `data/logs` folder. Preserve the target `/app/shared/qbittorrent-logs`.
+
+Login and renewal both check the running container, process, recent WireGuard handshake, route and listener. Hotio must have a default-drop output firewall and the validated forwarded port must match the listener when automatic forwarding is enabled. Hotio's IPv4 report must belong to this container start. Binhex uses a current, explicit qBittorrent external address log entry. An unavailable VPN address stops session creation.
+
+The seedbox update runs curl directly inside the verified container, bound to wg0. It sends the cookie via standard input. Keep the app and Docker socket private. The existing Advanced screen and settings store still contain credentials. Do not publish the app to the internet.
+
+Run `python -m unittest -v test_qb_vpn` for synthetic checks without a tracker connection.
 
 ---
 
