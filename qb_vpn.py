@@ -6,6 +6,10 @@ from pathlib import Path
 import json
 import re
 import subprocess
+import threading
+import time
+
+import requests
 
 DEFAULT_CONTAINER = 'binhex-qbittorrentvpn'
 DEFAULT_LOG = '/app/shared/qbittorrent-logs/qbittorrent.log'
@@ -14,6 +18,13 @@ ENDPOINT = 'https://t.myanonamouse.net/json/dynamicSeedbox.php'
 
 class VpnError(RuntimeError):
     """A safe error message with no raw Docker output or credentials."""
+
+
+class DockerTimeout(VpnError):
+    """The Docker daemon may still be processing a timed-out command."""
+
+
+_restart_lock = threading.Lock()
 
 
 def target(settings):
@@ -27,7 +38,9 @@ def _docker(*args, stdin=None, timeout=10):
     try:
         result = subprocess.run(['docker', *args], input=stdin, capture_output=True,
                                 text=True, timeout=timeout, errors='replace')
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        raise DockerTimeout('Docker command timed out.') from None
+    except OSError:
         raise VpnError('Docker unavailable or timed out. Check the configured container.') from None
     if result.returncode:
         raise VpnError('Docker or VPN check failed. Verify the target, wg0 and the qBittorrent listener.')
@@ -70,6 +83,64 @@ def ready(settings):
     if kind not in ('hotio', 'binhex'):
         raise VpnError('Could not verify qBittorrent and WireGuard.')
     return state[1], state[3], kind
+
+
+def restart(settings, report):
+    """Issue one restart, then verify the new start of that exact container."""
+    if not _restart_lock.acquire(blocking=False):
+        raise VpnError('A qBittorrent restart is already in progress.')
+    try:
+        name = target(settings)
+        url = settings.get('qbittorrent_url', '').strip()
+        if not url:
+            raise VpnError('Set the qBittorrent Web UI URL in Config first.')
+        if '://' not in url:
+            url = 'http://' + url
+        try:
+            requests.Request('GET', url).prepare()
+            if not url.startswith(('http://', 'https://')):
+                raise ValueError
+            delay = int(settings.get('qbittorrent_restart_delay', 120))
+            if not 30 <= delay <= 600:
+                raise ValueError
+        except (ValueError, TypeError, requests.RequestException):
+            raise VpnError('Check the Web UI URL and readiness wait in Config.') from None
+
+        # Docker keeps processing a restart when its CLI times out. Do not
+        # interrupt a graceful shutdown or send a second stop/start command.
+        state = _docker('inspect', '--type=container', '--format',
+                        '{{.Name}} {{.Id}} {{.State.StartedAt}} {{json .Config.StopTimeout}}',
+                        name).split()
+        if len(state) != 4 or state[0] != '/' + name:
+            raise VpnError('Could not identify the configured qBittorrent container.')
+        _, cid, previous, grace = state
+        command_wait = max(60, int(grace) + 30) if grace.isdigit() else max(210, delay)
+        report(f'Waiting up to {command_wait}s for Docker to restart {name}.')
+        started = time.monotonic()
+        try:
+            _docker('restart', cid, timeout=command_wait)
+        except DockerTimeout:
+            report('Docker is still pending. Checking for a new start without retrying.')
+        except VpnError:
+            raise VpnError('Docker could not restart qBittorrent. Check the container logs.') from None
+
+        report(f'Allowing {delay}s for the new Web UI, WireGuard and listening port.')
+        deadline = time.monotonic() + delay
+        while time.monotonic() < deadline:
+            try:
+                response = requests.get(url, timeout=5, allow_redirects=False)
+                if response.status_code in (200, 401, 403):
+                    actual, stamp, _ = ready(settings)
+                    if actual == cid and stamp != previous:
+                        report(f'New start and VPN verified after {int(time.monotonic() - started)}s.')
+                        return name
+            except (requests.RequestException, VpnError):
+                pass
+            time.sleep(2)
+        raise VpnError('Could not confirm a new qBittorrent start, Web UI and VPN. '
+                       'No second restart was sent. Check Docker and the VPN logs.')
+    finally:
+        _restart_lock.release()
 
 
 def _public(value):

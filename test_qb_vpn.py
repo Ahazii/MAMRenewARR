@@ -2,7 +2,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import qb_vpn as vpn
 
@@ -87,6 +87,86 @@ class TestVpn(unittest.TestCase):
                 with self.assertRaises(vpn.VpnError) as error:
                     vpn.ready(self.settings)
                 self.assertNotIn('SYNTHETIC', str(error.exception))
+
+
+class TestRestart(unittest.TestCase):
+    def setUp(self):
+        self.settings = {'qbittorrentvpn_container': 'hotio-qbittorrent',
+                         'qbittorrent_url': 'http://localhost:8080', 'qbittorrent_restart_delay': '120'}
+        self.before = '/hotio-qbittorrent abc123 old 180'
+        self.after = ('abc123', 'new', 'hotio')
+        self.now = 0
+        self.report = Mock()
+        for attr in ('_docker', 'ready', 'requests.get', 'time.sleep', 'time.monotonic'):
+            p = patch('qb_vpn.' + attr)
+            setattr(self, attr.split('.')[-1], p.start())
+            self.addCleanup(p.stop)
+        self.monotonic.side_effect = lambda: self.now
+        self.sleep.side_effect = self.advance
+        self.get.return_value.status_code = 200
+        self.ready.return_value = self.after
+        self._docker.side_effect = [self.before, 'abc123']
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def restart(self):
+        return vpn.restart(self.settings, self.report)
+
+    def test_slow_shutdown_does_not_consume_readiness_time(self):
+        def docker(command, *args, **kwargs):
+            if command == 'inspect':
+                return self.before
+            self.assertEqual((command, args, kwargs), ('restart', ('abc123',), {'timeout': 210}))
+            self.advance(113)
+        self._docker.side_effect = docker
+        self.get.side_effect = [vpn.requests.ConnectionError()] * 10 + [Mock(status_code=200)] * 2
+        self.ready.side_effect = [vpn.VpnError('VPN starting'), self.after]
+        self.assertEqual(self.restart(), 'hotio-qbittorrent')
+        self.assertEqual(self.now, 135)
+        self.assertEqual(self._docker.call_count, 2)
+
+    def test_pending_restart_waits_for_new_start_and_never_reissues(self):
+        self._docker.side_effect = [self.before, vpn.DockerTimeout('pending')]
+        self.ready.side_effect = [('abc123', 'old', 'hotio'), self.after]
+        self.assertEqual(self.restart(), 'hotio-qbittorrent')
+        self.assertEqual(self.ready.call_count, 2)
+        self.assertEqual(self._docker.call_args_list[1:], [call('restart', 'abc123', timeout=210)])
+
+    def test_old_start_replacement_and_unready_vpn_fail_closed(self):
+        for result in [('abc123', 'old', 'hotio'), ('other', 'new', 'hotio'), vpn.VpnError('starting')]:
+            self._docker.reset_mock()
+            self._docker.side_effect = [self.before, 'abc123']
+            self.ready.side_effect = [result] * 60
+            with self.assertRaisesRegex(vpn.VpnError, 'No second restart'):
+                self.restart()
+            self.assertEqual(self._docker.call_count, 2)
+
+    def test_rejects_wrong_target_and_failed_command(self):
+        self._docker.side_effect = [self.before.replace('hotio-', 'wrong-')]
+        with self.assertRaises(vpn.VpnError):
+            self.restart()
+        self.assertEqual(self._docker.call_count, 1)
+        self._docker.side_effect = [self.before, vpn.VpnError('SYNTHETIC')]
+        with self.assertRaises(vpn.VpnError) as exc:
+            self.restart()
+        self.assertNotIn('SYNTHETIC', str(exc.exception))
+        self.get.assert_not_called()
+
+    def test_invalid_configuration_and_concurrent_restart_do_not_touch_docker(self):
+        with vpn._restart_lock, self.assertRaisesRegex(vpn.VpnError, 'already'):
+            self.restart()
+        for key, val in [('qbittorrent_restart_delay', '0'), ('qbittorrent_url', 'file:///tmp')]:
+            with patch.dict(self.settings, {key: val}), self.assertRaises(vpn.VpnError):
+                self.restart()
+        self._docker.assert_not_called()
+
+    def test_missing_stop_timeout_and_delayed_web_ui(self):
+        self._docker.side_effect = [self.before.replace('180', 'null'), 'abc123']
+        self.get.side_effect = [Mock(status_code=503), Mock(status_code=403)]
+        self.restart()
+        self._docker.assert_called_with('restart', 'abc123', timeout=210)
+        self.ready.assert_called_once()
 
 
 if __name__ == '__main__':

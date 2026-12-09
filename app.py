@@ -1498,246 +1498,41 @@ def api_qbittorrent_logout():
 
 @app.route('/api/restart_qbittorrent_container', methods=['POST'])
 def api_restart_qbittorrent_container():
-    """Restart the configured qBittorrent container and verify its VPN."""
-    log_info("Restart qBittorrent Container request started")
-    status_updates = []
-    
+    """Restart once. Only accept a new start with a working VPN."""
+    updates = []
+
+    def report(message):
+        updates.append(message)
+        log_info(message)
+
     try:
-        import subprocess
-        
-        # Get settings
-        settings = load_settings()
-        container_name = qb_vpn.target(settings)
-        qbittorrent_url = settings.get('qbittorrent_url', '')
-        restart_delay = int(settings.get('qbittorrent_restart_delay', 120))
-        
-        log_debug(f"Container name: {container_name}")
-        log_debug(f"qBittorrent URL: {qbittorrent_url}")
-        log_debug(f"Restart delay: {restart_delay} seconds")
-        
-        if not qbittorrent_url:
-            status_updates.append("qBittorrent URL not configured")
-            return jsonify({
-                'success': False,
-                'message': 'qBittorrent URL not configured. Please set in Config page.',
-                'status_updates': status_updates
-            })
-        
-        # Ensure URL has http:// prefix
-        if not qbittorrent_url.startswith('http'):
-            qbittorrent_url = 'http://' + qbittorrent_url
-        
-        # Check if container exists
-        status_updates.append("Checking if container exists...")
-        log_info("Checking if container exists")
-        
+        name = qb_vpn.restart(load_settings(), report)
+        return jsonify(success=True, message=f'Successfully restarted {name}', status_updates=updates)
+    except qb_vpn.VpnError as exc:
+        message = str(exc)
+    except Exception:
+        message = 'Unexpected qBittorrent restart error. Check the configuration and Docker.'
+    log_error(message)
+    return jsonify(success=False, message=message, status_updates=updates)
+
+
+def prepare_qbittorrent(steps):
+    """Preserve existing sessions if the restart or VPN verification fails."""
+    for label, action in [('Restart qBittorrent', api_restart_qbittorrent_container),
+                          ('Clear Cookies', api_clear_cookies)]:
+        log_info(f'Step {len(steps) + 1}: {label}')
         try:
-            result = subprocess.run(
-                ['docker', 'ps', '-a', '--filter', f'name={container_name}', '--format', '{{.Names}}'],
-                capture_output=True, text=True, timeout=10
-            )
-            
-            if result.returncode != 0:
-                status_updates.append(f"Docker command failed: {result.stderr}")
-                log_info(f"Docker ps command failed: {result.stderr}")
-                return jsonify({
-                    'success': False,
-                    'message': 'Failed to check Docker container status',
-                    'status_updates': status_updates
-                })
-            
-            container_list = result.stdout.strip().split('\n')
-            if container_name not in container_list:
-                status_updates.append(f"Container '{container_name}' not found")
-                log_info(f"Container '{container_name}' not found")
-                return jsonify({
-                    'success': False,
-                    'message': f"Container '{container_name}' not found",
-                    'status_updates': status_updates
-                })
-            
-            status_updates.append(f"Found container: {container_name}")
-            log_info(f"Found container: {container_name}")
-            
-        except subprocess.TimeoutExpired:
-            status_updates.append("Docker command timed out")
-            return jsonify({
-                'success': False,
-                'message': 'Docker command timed out',
-                'status_updates': status_updates
-            })
-        
-        # Restart container
-        status_updates.append("Restarting container...")
-        log_info(f"Restarting container {container_name}")
-        
-        try:
-            result = subprocess.run(
-                ['docker', 'restart', container_name],
-                capture_output=True, text=True, timeout=30
-            )
-            
-            if result.returncode == 0:
-                status_updates.append("Container restart command sent")
-                log_info("Container restart command successful")
-            else:
-                status_updates.append(f"Restart command failed: {result.stderr}")
-                log_info(f"Restart command failed: {result.stderr}")
-                return jsonify({
-                    'success': False,
-                    'message': f'Restart command failed: {result.stderr}',
-                    'status_updates': status_updates
-                })
-        except subprocess.TimeoutExpired:
-            status_updates.append("Restart command timed out")
-            return jsonify({
-                'success': False,
-                'message': 'Restart command timed out',
-                'status_updates': status_updates
-            })
-        
-        # Monitor URL to check if container is up
-        status_updates.append(f"Monitoring {qbittorrent_url} for up to {restart_delay} seconds...")
-        log_info(f"Monitoring {qbittorrent_url} for container availability")
-        
-        start_time = time.time()
-        container_up = False
-        
-        while time.time() - start_time < restart_delay:
-            try:
-                response = requests.get(qbittorrent_url, timeout=5)
-                if response.status_code in [200, 401, 403]:
-                    qb_vpn.ready(settings)
-                    container_up = True
-                    elapsed = int(time.time() - start_time)
-                    status_updates.append(f"Container is UP after {elapsed} seconds")
-                    log_info(f"Container became accessible after {elapsed} seconds")
-                    break
-            except (requests.exceptions.RequestException, qb_vpn.VpnError):
-                pass  # Not up yet, continue waiting
-            
-            time.sleep(2)  # Wait 2 seconds between checks
-        
-        if container_up:
-            return jsonify({
-                'success': True,
-                'message': f'Successfully restarted {container_name}',
-                'status_updates': status_updates
-            })
-        else:
-            # Fallback: stop and start
-            status_updates.append(f"Container did not come up within {restart_delay} seconds")
-            status_updates.append("Attempting fallback: stop then start...")
-            log_info("Restart failed, attempting fallback stop/start")
-            
-            # Stop container
-            status_updates.append("Stopping container...")
-            log_info(f"Stopping container {container_name}")
-            
-            try:
-                result = subprocess.run(
-                    ['docker', 'stop', container_name],
-                    capture_output=True, text=True, timeout=60
-                )
-                
-                if result.returncode == 0:
-                    status_updates.append("Container stopped")
-                    log_info("Container stop command successful")
-                else:
-                    status_updates.append(f"Stop command failed: {result.stderr}")
-                    log_info(f"Stop command failed: {result.stderr}")
-                    return jsonify({
-                        'success': False,
-                        'message': f'Stop command failed: {result.stderr}',
-                        'status_updates': status_updates
-                    })
-            except subprocess.TimeoutExpired:
-                status_updates.append("Stop command timed out")
-                return jsonify({
-                    'success': False,
-                    'message': 'Stop command timed out',
-                    'status_updates': status_updates
-                })
-            
-            # Wait for restart_delay
-            status_updates.append(f"Waiting {restart_delay} seconds...")
-            log_info(f"Waiting {restart_delay} seconds before starting container")
-            time.sleep(restart_delay)
-            
-            # Start container
-            status_updates.append("Starting container...")
-            log_info(f"Starting container {container_name}")
-            
-            try:
-                result = subprocess.run(
-                    ['docker', 'start', container_name],
-                    capture_output=True, text=True, timeout=30
-                )
-                
-                if result.returncode == 0:
-                    status_updates.append("Container start command sent")
-                    log_info("Container start command successful")
-                else:
-                    status_updates.append(f"Start command failed: {result.stderr}")
-                    log_info(f"Start command failed: {result.stderr}")
-                    return jsonify({
-                        'success': False,
-                        'message': f'Start command failed: {result.stderr}',
-                        'status_updates': status_updates
-                    })
-            except subprocess.TimeoutExpired:
-                status_updates.append("Start command timed out")
-                return jsonify({
-                    'success': False,
-                    'message': 'Start command timed out',
-                    'status_updates': status_updates
-                })
-            
-            # Monitor again
-            status_updates.append(f"Monitoring {qbittorrent_url} for up to {restart_delay} seconds...")
-            log_info(f"Monitoring {qbittorrent_url} again after manual start")
-            
-            start_time = time.time()
-            container_up = False
-            
-            while time.time() - start_time < restart_delay:
-                try:
-                    response = requests.get(qbittorrent_url, timeout=5)
-                    if response.status_code in [200, 401, 403]:
-                        qb_vpn.ready(settings)
-                        container_up = True
-                        elapsed = int(time.time() - start_time)
-                        status_updates.append(f"Container is UP after {elapsed} seconds")
-                        log_info(f"Container became accessible after {elapsed} seconds (fallback)")
-                        break
-                except (requests.exceptions.RequestException, qb_vpn.VpnError):
-                    pass
-                
-                time.sleep(2)
-            
-            if container_up:
-                return jsonify({
-                    'success': True,
-                    'message': f'Successfully restarted {container_name} using fallback method',
-                    'status_updates': status_updates
-                })
-            else:
-                status_updates.append("Container failed to start even with fallback method")
-                log_info("Container failed to start with fallback method")
-                return jsonify({
-                    'success': False,
-                    'message': f'Failed to restart {container_name} - container not responding',
-                    'status_updates': status_updates
-                })
-            
-    except Exception as e:
-        status_updates.append(f"Error: {str(e)}")
-        log_info(f"Restart container error: {str(e)}")
-        return jsonify({
-            'success': False,
-            'message': f'Restart error: {str(e)}',
-            'status_updates': status_updates
-        })
+            result = action().get_json()
+            status = 'SUCCESS' if result['success'] else 'FAILED'
+            message = result['message']
+        except Exception:
+            status, message = 'ERROR', f'{label} failed unexpectedly.'
+        steps.append({'name': label, 'status': status, 'message': message})
+        if status != 'SUCCESS':
+            log_error(f'{label}: {message}')
+            save_run_to_history(False, steps)
+            return jsonify(success=False, message=message, steps=steps)
+    return None
 
 # Global variable to track Prowlarr browser state
 prowlarr_driver = None
@@ -2229,49 +2024,9 @@ def api_fix_myanonamouse():
     overall_success = True
     
     try:
-        # Step 1: Clear Cookies
-        log_info("Step 1: Clear Cookies")
-        try:
-            response = api_clear_cookies()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Clear Cookies', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Clear Cookies: Success")
-            else:
-                steps.append({'name': 'Clear Cookies', 'status': 'FAILED', 'message': data['message']})
-                log_error(f"✗ Clear Cookies: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Clear Cookies', 'status': 'ERROR', 'message': str(e)})
-            log_error(f"✗ Clear Cookies error: {e}")
-            overall_success = False
-        
-        # Step 2: Restart qBittorrent Container
-        log_info("Step 2: Restart qBittorrent Container")
-        try:
-            response = api_restart_qbittorrent_container()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Restart qBittorrent', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Restart qBittorrent: Success")
-            else:
-                steps.append({'name': 'Restart qBittorrent', 'status': 'FAILED', 'message': data['message']})
-                log_error(f"✗ Restart qBittorrent: {data['message']}")
-                overall_success = False
-                # Critical failure - stop here
-                return jsonify({
-                    'success': False,
-                    'message': 'Fix MyAnonamouse failed: Could not restart qBittorrent container',
-                    'steps': steps
-                })
-        except Exception as e:
-            steps.append({'name': 'Restart qBittorrent', 'status': 'ERROR', 'message': str(e)})
-            log_error(f"✗ Restart qBittorrent error: {e}")
-            return jsonify({
-                'success': False,
-                'message': f'Fix MyAnonamouse failed: {str(e)}',
-                'steps': steps
-            })
+        failure = prepare_qbittorrent(steps)
+        if failure is not None:
+            return failure
         
         # Step 3: Wait 30 seconds
         log_info("Step 3: Waiting 30 seconds...")
@@ -2552,39 +2307,9 @@ def api_fix_all():
     overall_success = True
     
     try:
-        # Step 1: Clear Cookies
-        log_info("Step 1: Clear Cookies")
-        try:
-            response = api_clear_cookies()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Clear Cookies', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Clear Cookies: Success")
-            else:
-                steps.append({'name': 'Clear Cookies', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Clear Cookies: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Clear Cookies', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Clear Cookies error: {e}")
-            overall_success = False
-        
-        # Step 2: Restart qBittorrent Container
-        log_info("Step 2: Restart qBittorrent Container")
-        try:
-            response = api_restart_qbittorrent_container()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Restart qBittorrent', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Restart qBittorrent: Success")
-            else:
-                steps.append({'name': 'Restart qBittorrent', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Restart qBittorrent: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Restart qBittorrent', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Restart qBittorrent error: {e}")
-            overall_success = False
+        failure = prepare_qbittorrent(steps)
+        if failure is not None:
+            return failure
         
         # Step 3: Wait 30 seconds
         log_info("Step 3: Waiting 30 seconds...")
@@ -2955,7 +2680,8 @@ def timer_worker():
                     next_run_dt = calculate_next_run_time(add_interval_days=True)
                     with timer_lock:
                         timer_state['next_run'] = next_run_dt.strftime('%Y-%m-%d %H:%M:%S')
-                    
+                        save_timer_state()
+
                     log_info(f"Next run scheduled: {timer_state['next_run']}")
                     check_count = 0  # Reset counter after run
             

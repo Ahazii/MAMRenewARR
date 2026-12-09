@@ -8,7 +8,9 @@
 
 ## Hotio qBittorrent
 
-In Config, enter the exact container name (for example `hotio-qbittorrent`), its web URL and an adequate restart delay. Bind qBittorrent to `wg0`. Enable Hotio VPN and automatic port forwarding for PIA. If using the example mounts below, replace the source of the read-only log mount with the new profile's `data/logs` folder. Preserve the target `/app/shared/qbittorrent-logs`.
+In Config, enter the exact container name (for example `hotio-qbittorrent`), its web URL and the readiness wait (default 120 seconds). Bind qBittorrent to `wg0`. Enable Hotio VPN and automatic port forwarding for PIA. If using the example mounts below, replace the source of the read-only log mount with the new profile's `data/logs` folder. Preserve the target `/app/shared/qbittorrent-logs`.
+
+MAMRenewARR allows Docker its configured stop timeout plus 30 seconds, with a minimum of 60 seconds. Without a finite stop timeout it waits at least 210 seconds. The readiness wait starts separately. A delayed Docker response never triggers a second stop or restart. The app checks the same container ID, a changed start time, the Web UI and the VPN before clearing sessions. If verification fails, check Docker and VPN logs before trying again.
 
 Login and renewal both check the running container, process, recent WireGuard handshake, route and listener. Hotio must have a default-drop output firewall and the validated forwarded port must match the listener when automatic forwarding is enabled. Hotio's IPv4 report must belong to this container start. Binhex uses a current, explicit qBittorrent external address log entry. An unavailable VPN address stops session creation.
 
