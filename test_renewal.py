@@ -102,6 +102,19 @@ class RenewalTests(unittest.TestCase):
         self.handlers['api_clear_cookies'].assert_not_called()
         self.handlers['api_logout_mam'].assert_called_once()
 
+    def test_policy_page_stops_scheduled_run_before_restart_or_cookie_changes(self):
+        from mam_session import check_location
+        self.open_form.side_effect = lambda *_: check_location(
+            'https://www.myanonamouse.net/changes/agree.php?returnto=redacted')
+        result = service.run_fix_all_as_timer().get_json()
+        self.assertFalse(result['success'])
+        self.assertIn('Review MAM policy changes', result['message'])
+        self.assertNotIn('returnto', str(result))
+        self.assertIn('Review MAM policy changes', self.history.call_args.args[1][0]['message'])
+        for name, handler in self.handlers.items():
+            if name != 'api_logout_mam':
+                handler.assert_not_called()
+
     def test_recovery_can_use_verified_vpn_without_restart(self):
         data = service.renew_sessions('Recovery', renew_qb=True, renew_prowlarr=True,
                                       restart=False).get_json()

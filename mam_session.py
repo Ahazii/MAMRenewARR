@@ -18,6 +18,11 @@ def check_location(url):
     if (location.scheme != 'https' or location.hostname not in HOSTS or
             location.port not in (443, None) or location.username is not None):
         raise SessionPageError('Unexpected MAM page. Check the configured URLs.')
+    # This is an account decision. Never click or submit the policy form.
+    if location.path.rstrip('/') == '/changes/agree.php':
+        raise SessionPageError(
+            'Review MAM policy changes in your browser. '
+            'Retry when Preferences > Security opens normally.')
 
 
 def visible(scope, selector):

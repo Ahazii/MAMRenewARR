@@ -79,6 +79,16 @@ class BrowserChecks(unittest.TestCase):
             open_session_form(page, dict(mam_username='test', mam_password='fake'))
         self.assertEqual(page.find_element(By.NAME, 'email').get_attribute('value'), '')
 
+    def test_policy_redirect_stops_before_interacting(self):
+        for destination in ('/changes/agree.php', '/changes/agree.php?returnto=%2Fpreferences%2F'):
+            with self.subTest(destination=destination):
+                page = Page(self.driver, '<form><input name=email><input name=password type=password>'
+                            '<input type=submit></form>' + FORM,
+                            'https://www.myanonamouse.net' + destination)
+                with self.assertRaisesRegex(SessionPageError, 'Review MAM policy changes'):
+                    open_session_form(page, dict(mam_username='synthetic', mam_password='synthetic'))
+                self.assertEqual(page.find_element(By.NAME, 'email').get_attribute('value'), '')
+
     def test_unknown_redirect(self):
         with self.assertRaisesRegex(SessionPageError, 'Unexpected'):
             open_session_form(Page(self.driver, FORM, 'https://example.invalid/'), {})

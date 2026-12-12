@@ -74,6 +74,10 @@ before interrupting qBittorrent. If MAM requires a browser check or an extra sig
 step, check the account in your normal browser and review the run history before
 retrying. Signing in on your PC does not sign in the container.
 
+If the history says **Review MAM policy changes**, sign in to MyAnonamouse in
+your browser and review the notice. The app leaves the decision to you. Retry
+once you can open **Preferences → Security** normally.
+
 A renewal only overwrites the saved cookie for a client when MAM returns a
 replacement. It only sends a newly created value to that client during the run.
 If the update fails after creation, check the history before retrying the send
