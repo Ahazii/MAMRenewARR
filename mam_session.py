@@ -34,14 +34,19 @@ def find_session_form(driver):
     """Match the controls together, independent of title, CSS class and table layout."""
     matches = []
     for address in visible(driver, 'input#iip'):
-        # Prefer the innermost table enclosing the controls, then its form.
-        for container in address.find_elements(By.XPATH, './ancestor::table[1] | ./ancestor::form[1]')[::-1]:
-            if all(len(visible(container, selector)) == 1 for selector in (
-                'input#sLabel', 'input[name="asn"][value="yes"]', 'input[name="asn"][value="no"]',
-                'input[name="dynSeed"][value="yes"]', 'input[name="dynSeed"][value="no"]',
-            )):
-                matches.append(container)
-                break
+        # The label is a textarea on MAM. Its inner table ends before Submit.
+        # Stay inside the same form even if an outer table spans multiple forms.
+        containers = (address.find_elements(By.XPATH, './ancestor::form[1]') or
+                      address.find_elements(By.XPATH, './ancestor::table[1]'))
+        if not containers:
+            continue
+        container = containers[0]
+        if all(len(visible(container, selector)) == 1 for selector in (
+            'input#sLabel, textarea#sLabel',
+            'input[name="asn"][value="yes"]', 'input[name="asn"][value="no"]',
+            'input[name="dynSeed"][value="yes"]', 'input[name="dynSeed"][value="no"]',
+        )):
+            matches.append(container)
     if len(matches) > 1:
         raise SessionPageError('Multiple session forms. Check MAM security settings.')
     return matches[0] if matches else None

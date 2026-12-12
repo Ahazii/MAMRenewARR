@@ -62,6 +62,25 @@ class BrowserChecks(unittest.TestCase):
                     '<tr><td>' + FIELDS + '</td></tr></table>')
         self.assertEqual(open_session_form(page, {}).tag_name, 'table')
 
+    def test_multiline_label_and_submit_outside_nested_table(self):
+        fields, submit = FIELDS.split('<input type="submit"')
+        fields = fields.replace('<input id="sLabel">', '<textarea id="sLabel"></textarea>')
+        page = Page(self.driver, '<form><input type=submit value="Submit changes!"></form>'
+                    '<form id="sessions"><table><tr><td><table><tr><td>' + fields +
+                    '</td></tr></table><input type="submit"' + submit + '</td></tr></table></form>')
+        form = open_session_form(page, {})
+        self.assertEqual(form.get_attribute('id'), 'sessions')
+        form.find_element(By.ID, 'sLabel').send_keys('test-client')
+        self.assertEqual(form.find_element(By.ID, 'sLabel').get_attribute('value'), 'test-client')
+        self.assertEqual(session_submit(form).find_element(By.XPATH, './ancestor::form[1]'), form)
+
+    def test_do_not_borrow_submit_from_adjacent_form(self):
+        fields = FIELDS.split('<input type="submit"')[0]
+        page = Page(self.driver, '<table><tr><td><form>' + fields + '</form>'
+                    '<form><input type=submit value="Submit changes!"></form></td></tr></table>')
+        with self.assertRaisesRegex(SessionPageError, 'button'):
+            open_session_form(page, {})
+
     def test_generic_login_redirects_to_security(self):
         html = ('<form action="https://www.myanonamouse.net/login.php">'
                 '<input name=email><input name=password type=password>'
