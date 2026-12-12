@@ -1,5 +1,7 @@
 from flask import Flask, render_template, jsonify, request, redirect, url_for, send_from_directory
 import qb_vpn
+from mam_session import (SessionPageError, ensure_mam_login, open_session_form,
+                         read_session_value, session_submit)
 import os
 import json
 import requests
@@ -13,12 +15,13 @@ from logging.handlers import RotatingFileHandler
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-SETTINGS_FILE = os.path.join('/app/data', 'settings.json')
-LOG_FILE = os.path.join('/app/data', 'mamrenewarr.log')
-HISTORY_FILE = os.path.join('/app/data', 'run_history.json')
+DATA_DIR = os.environ.get('MAMRENEWARR_DATA_DIR', '/app/data')
+SETTINGS_FILE = os.path.join(DATA_DIR, 'settings.json')
+LOG_FILE = os.path.join(DATA_DIR, 'mamrenewarr.log')
+HISTORY_FILE = os.path.join(DATA_DIR, 'run_history.json')
 
 # Ensure data directory exists
-os.makedirs('/app/data', exist_ok=True)
+os.makedirs(DATA_DIR, exist_ok=True)
 
 # Configure logging with both console and file handlers
 logger = logging.getLogger(__name__)
@@ -49,7 +52,7 @@ logging.getLogger().setLevel(logging.INFO)
 
 def load_settings():
     # Ensure data directory exists
-    os.makedirs('/app/data', exist_ok=True)
+    os.makedirs(DATA_DIR, exist_ok=True)
     if os.path.exists(SETTINGS_FILE):
         with open(SETTINGS_FILE, 'r') as f:
             return json.load(f)
@@ -303,66 +306,6 @@ def get_or_create_global_driver():
     except Exception as e:
         log_error(f"Error creating global driver: {e}")
         return None
-
-def ensure_mam_login(driver, settings):
-    """Ensure the driver is logged into MAM"""
-    mam_url = settings.get('mam_url', 'https://www.myanonamouse.net/')
-    username = settings.get('mam_username', '')
-    password = settings.get('mam_password', '')
-    
-    if not username or not password:
-        raise Exception('MAM credentials not configured')
-    
-    try:
-        # Check current URL to see if we need to login
-        current_url = driver.current_url
-        if 'myanonamouse.net' not in current_url:
-            # Navigate to main page first
-            driver.get(mam_url.rstrip('/'))
-            time.sleep(2)
-        
-        # Check if we're already logged in
-        if 'login.php' not in driver.current_url:
-            return True  # Already logged in
-        
-        # Need to login
-        from selenium.webdriver.common.by import By
-        from selenium.common.exceptions import NoSuchElementException
-        
-        login_url = mam_url.rstrip('/') + '/login.php'
-        driver.get(login_url)
-        time.sleep(2)
-        
-        # Find and fill login form
-        email_field = driver.find_element(By.NAME, "email")
-        password_field = driver.find_element(By.NAME, "password")
-        
-        email_field.clear()
-        email_field.send_keys(username)
-        password_field.clear()
-        password_field.send_keys(password)
-        
-        # Try to check remember me
-        try:
-            remember_checkbox = driver.find_element(By.NAME, "rememberMe")
-            if not remember_checkbox.is_selected():
-                remember_checkbox.click()
-        except NoSuchElementException:
-            pass
-        
-        # Submit form
-        login_button = driver.find_element(By.CSS_SELECTOR, "input[type='submit']")
-        login_button.click()
-        time.sleep(3)
-        
-        # Check if login successful
-        if 'login.php' not in driver.current_url:
-            return True
-        else:
-            raise Exception('Login failed - still on login page')
-            
-    except Exception as e:
-        raise Exception(f'Login error: {str(e)}')
 
 # Global session for MAM operations
 mam_session = None
@@ -661,8 +604,8 @@ def api_view_sessions():
         except NoSuchElementException:
             debug_info.append("Sessions table not found on page")
             return jsonify({
-                'success': True,  # Still successful navigation
-                'message': 'Navigated to security page (sessions table not found)',
+                'success': False,
+                'message': 'MAM sessions table not found.',
                 'current_url': current_url,
                 'debug_info': debug_info
             })
@@ -1022,8 +965,7 @@ def api_delete_old_sessions():
                     break
                     
             except NoSuchElementException:
-                debug_info.append("Sessions table not found")
-                break
+                return jsonify(success=False, message="MAM sessions table not found.", debug_info=[])
             
             total_iterations += 1
         
@@ -1058,7 +1000,6 @@ def api_delete_old_sessions():
 def create_session_cookie(cookie_type, ip_address, use_asn, allow_dynamic_seedbox, label):
     """Helper function to create a session cookie"""
     settings = load_settings()
-    security_page_url = settings.get('security_page', 'https://www.myanonamouse.net/preferences/index.php?view=security')
     debug_info = []
     
     try:
@@ -1068,37 +1009,14 @@ def create_session_cookie(cookie_type, ip_address, use_asn, allow_dynamic_seedbo
         
         debug_info.append(f"Creating {cookie_type} session cookie")
         
-        # Ensure we're logged into MAM
-        try:
-            ensure_mam_login(driver, settings)
-            debug_info.append("Login ensured")
-        except Exception as e:
-            debug_info.append(f"Login failed: {str(e)}")
-            return {'success': False, 'message': f'Login failed: {str(e)}', 'debug_info': debug_info}
-        
         from selenium.webdriver.common.by import By
         from selenium.common.exceptions import NoSuchElementException
-        
-        # Navigate to security page
-        debug_info.append("Navigating to security page")
-        driver.get(security_page_url)
-        time.sleep(3)
-        
-        # Find the "Create session" form at the bottom
-        debug_info.append("Looking for Create session form")
+
         try:
-            # Find the row with "Create session" text
-            create_session_row = driver.find_element(By.XPATH, "//td[contains(@class, 'row2') and text()='Create session']")
-            debug_info.append("Found Create session row")
-            
-            # Get the form container (should be in same table)
-            form_table = create_session_row.find_element(By.XPATH, "./ancestor::table[1]")
-            debug_info.append("Found form table")
-            
-        except NoSuchElementException:
-            debug_info.append("Could not find Create session form")
-            return {'success': False, 'message': 'Create session form not found', 'debug_info': debug_info}
-        
+            form_table = open_session_form(driver, settings)
+        except SessionPageError as exc:
+            return dict(success=False, message=str(exc), debug_info=debug_info)
+
         # Fill in the IP address
         try:
             ip_field = form_table.find_element(By.ID, "iip")
@@ -1153,7 +1071,7 @@ def create_session_cookie(cookie_type, ip_address, use_asn, allow_dynamic_seedbo
         
         # Click submit button
         try:
-            submit_button = form_table.find_element(By.CSS_SELECTOR, "input[type='submit'][value='Submit changes!']")
+            submit_button = session_submit(form_table)
             submit_button.click()
             debug_info.append("Clicked submit button")
         except NoSuchElementException:
@@ -1230,19 +1148,12 @@ def create_session_cookie(cookie_type, ip_address, use_asn, allow_dynamic_seedbo
             debug_info.append("WARNING: No confirmation dialog was handled")
             log_info("WARNING: No confirmation dialog found for session creation")
         
-        # Wait for page to load and extract cookie
-        time.sleep(3)
-        
         try:
-            # Look for the cookie textarea
-            cookie_textarea = driver.find_element(By.XPATH, "//textarea[@cols='100'][@rows='10']")
-            cookie_value = cookie_textarea.get_attribute('value')
+            # Wait for the response, including delayed textarea population.
+            cookie_value = read_session_value(driver)
             debug_info.append(f"Extracted cookie (length: {len(cookie_value)})")
             
-            if not cookie_value or len(cookie_value) < 50:
-                debug_info.append("Cookie appears to be empty or too short")
-                return {'success': False, 'message': 'Cookie extraction failed - empty or invalid cookie', 'debug_info': debug_info}
-            
+
             # Store cookie in settings with timestamp
             from datetime import datetime
             current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1258,11 +1169,7 @@ def create_session_cookie(cookie_type, ip_address, use_asn, allow_dynamic_seedbo
             save_settings(settings)
             debug_info.append(f"Saved {cookie_type} cookie and timestamp ({current_time}) to settings")
             
-            # Refresh the page to show the new session
-            debug_info.append("Refreshing page to show new session")
-            driver.get(security_page_url)
-            time.sleep(2)
-            
+
             log_info(f"✓ Successfully created {cookie_type} session cookie")
             
             return {
@@ -1271,9 +1178,8 @@ def create_session_cookie(cookie_type, ip_address, use_asn, allow_dynamic_seedbo
                 'debug_info': debug_info
             }
             
-        except NoSuchElementException:
-            debug_info.append("Could not find cookie textarea")
-            return {'success': False, 'message': 'Cookie textarea not found', 'debug_info': debug_info}
+        except SessionPageError as exc:
+            return dict(success=False, message=str(exc), debug_info=debug_info)
         
     except ImportError:
         return {'success': False, 'message': 'Selenium not available.', 'debug_info': debug_info}
@@ -1384,11 +1290,14 @@ def api_create_prowlarr_cookie():
     """Create Prowlarr session cookie"""
     log_info("Create Prowlarr Session Cookie request started")
     
-    # Get external IP for Prowlarr
+    # A failed IP lookup must never submit an error page to MAM.
     try:
-        ext_ip = requests.get('https://api.ipify.org', timeout=10).text.strip()
-        
-        if not ext_ip:
+        from ipaddress import IPv4Address
+        response = requests.get('https://api.ipify.org', timeout=10)
+        response.raise_for_status()
+        address = IPv4Address(response.text.strip())
+        ext_ip = str(address)
+        if not address.is_global or address.is_multicast:
             return jsonify({
                 'success': False,
                 'message': 'External IP not found. Please check your internet connection.',
@@ -1516,25 +1425,6 @@ def api_restart_qbittorrent_container():
     return jsonify(success=False, message=message, status_updates=updates)
 
 
-def prepare_qbittorrent(steps):
-    """Preserve existing sessions if the restart or VPN verification fails."""
-    for label, action in [('Restart qBittorrent', api_restart_qbittorrent_container),
-                          ('Clear Cookies', api_clear_cookies)]:
-        log_info(f'Step {len(steps) + 1}: {label}')
-        try:
-            result = action().get_json()
-            status = 'SUCCESS' if result['success'] else 'FAILED'
-            message = result['message']
-        except Exception:
-            status, message = 'ERROR', f'{label} failed unexpectedly.'
-        steps.append({'name': label, 'status': status, 'message': message})
-        if status != 'SUCCESS':
-            log_error(f'{label}: {message}')
-            save_run_to_history(False, steps)
-            return jsonify(success=False, message=message, steps=steps)
-    return None
-
-# Global variable to track Prowlarr browser state
 prowlarr_driver = None
 
 @app.route('/api/prowlarr_login', methods=['POST'])
@@ -2014,523 +1904,96 @@ def api_prowlarr_logout():
             'debug_info': debug_info
         })
 
-# Basic Mode Orchestration Endpoints
+# Basic and scheduled runs share the same browser and saved sessions.
+renewal_lock = threading.Lock()
+
+
+def renew_sessions(mode, *, renew_qb, renew_prowlarr, restart=True):
+    if not renewal_lock.acquire(blocking=False):
+        return jsonify(success=False, message='A renewal is already running.', steps=[])
+
+    steps = []
+
+    def step(name, action):
+        try:
+            result = action().get_json()
+            status = 'SUCCESS' if result['success'] else 'FAILED'
+            message = result['message']
+        except SessionPageError as exc:
+            status, message = 'FAILED', str(exc)
+        except Exception as exc:
+            status, message = 'ERROR', f'{name} failed ({type(exc).__name__}).'
+        steps.append(dict(name=name, status=status, message=message))
+        log_info(f'{name}: {status}')
+        return status == 'SUCCESS'
+
+    def preflight():
+        open_session_form(get_or_create_global_driver(), load_settings())
+        return jsonify(success=True, message='Verified the MAM session controls.')
+
+    qb_connected = False
+
+    def renew():
+        nonlocal qb_connected
+        # Never clear both stored cookies or bulk-delete existing MAM sessions.
+        # Creation replaces each value only once a new cookie has been read.
+        q_ready = p_ready = False
+        try:
+            if not step('Check MAM session form', preflight):
+                return
+            if renew_qb:
+                if restart:
+                    if not step('Restart qBittorrent', api_restart_qbittorrent_container):
+                        return
+                    time.sleep(30)
+                qb_connected = step('Verify qBittorrent VPN', api_qbittorrent_login)
+                if not qb_connected:
+                    return
+                q_ready = step('Create qBittorrent Session', api_create_qbittorrent_cookie)
+            if renew_prowlarr:
+                p_ready = step('Create Prowlarr Session', api_create_prowlarr_cookie)
+        finally:
+            step('Logout MAM', api_logout_mam)
+
+        if q_ready:
+            step('Send Cookie to MAM',
+                 lambda: _qbittorrent_send_cookie_internal(mode='Basic Mode - ' + mode))
+        if p_ready:
+            try:
+                if step('Login Prowlarr', api_prowlarr_login):
+                    step('Send Cookie to Prowlarr', api_prowlarr_send_cookie)
+            finally:
+                step('Logout Prowlarr', api_prowlarr_logout)
+
+    try:
+        try:
+            renew()
+        finally:
+            if qb_connected:
+                step('Logout qBittorrent', api_qbittorrent_logout)
+        ok = all(s['status'] == 'SUCCESS' for s in steps)
+        save_run_to_history(ok, steps)
+        message = (mode + ' completed successfully' if ok else
+                   next(s['message'] for s in steps if s['status'] != 'SUCCESS'))
+        return jsonify(success=ok, message=message, steps=steps)
+    finally:
+        renewal_lock.release()
+
 
 @app.route('/api/fix_myanonamouse', methods=['POST'])
 def api_fix_myanonamouse():
-    """Orchestrate Fix MyAnonamouse workflow"""
-    log_info("Fix MyAnonamouse orchestration started")
-    steps = []
-    overall_success = True
-    
-    try:
-        failure = prepare_qbittorrent(steps)
-        if failure is not None:
-            return failure
-        
-        # Step 3: Wait 30 seconds
-        log_info("Step 3: Waiting 30 seconds...")
-        steps.append({'name': 'Wait 30 seconds', 'status': 'SUCCESS', 'message': 'Waiting for container to stabilize'})
-        time.sleep(30)
-        
-        # Step 4: Get IPs
-        log_info("Step 4: Get IPs")
-        try:
-            response = api_get_ips()
-            data = response.get_json()
-            if data.get('external_ip') and data.get('vpn_ip') not in (None, '', 'Not Found'):
-                steps.append({'name': 'Get IPs', 'status': 'SUCCESS', 'message': f"External: {data['external_ip']}, VPN: {data['vpn_ip']}"})
-                log_info(f"✓ Get IPs: External={data['external_ip']}, VPN={data['vpn_ip']}")
-            else:
-                steps.append({'name': 'Get IPs', 'status': 'FAILED', 'message': 'Could not retrieve IPs'})
-                log_info("✗ Get IPs: Failed to retrieve")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Get IPs', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Get IPs error: {e}")
-            overall_success = False
-        
-        # Step 5: Create qBittorrent Session
-        log_info("Step 5: Create qBittorrent Session")
-        try:
-            response = api_create_qbittorrent_cookie()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Create qBittorrent Session', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Create qBittorrent Session: Success")
-            else:
-                steps.append({'name': 'Create qBittorrent Session', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Create qBittorrent Session: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Create qBittorrent Session', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Create qBittorrent Session error: {e}")
-            overall_success = False
-        
-        # Step 6: Logout MAM
-        log_info("Step 6: Logout MAM")
-        try:
-            response = api_logout_mam()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Logout MAM', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Logout MAM: Success")
-            else:
-                steps.append({'name': 'Logout MAM', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Logout MAM: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Logout MAM', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Logout MAM error: {e}")
-            overall_success = False
-        
-        # Step 7: Log into qBittorrent
-        log_info("Step 7: Log into qBittorrent")
-        try:
-            response = api_qbittorrent_login()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Login qBittorrent', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Login qBittorrent: Success")
-            else:
-                steps.append({'name': 'Login qBittorrent', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Login qBittorrent: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Login qBittorrent', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Login qBittorrent error: {e}")
-            overall_success = False
-        
-        # Step 8: Send Cookie to MAM
-        log_info("Step 8: Send Cookie to MAM")
-        try:
-            response = _qbittorrent_send_cookie_internal(mode='Basic Mode - Fix MyAnonamouse')
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Send Cookie to MAM', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Send Cookie to MAM: Success")
-            else:
-                steps.append({'name': 'Send Cookie to MAM', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Send Cookie to MAM: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Send Cookie to MAM', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Send Cookie to MAM error: {e}")
-            overall_success = False
-        
-        # Step 9: Logout qBittorrent
-        log_info("Step 9: Logout qBittorrent")
-        try:
-            response = api_qbittorrent_logout()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Logout qBittorrent', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Logout qBittorrent: Success")
-            else:
-                steps.append({'name': 'Logout qBittorrent', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Logout qBittorrent: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Logout qBittorrent', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Logout qBittorrent error: {e}")
-            overall_success = False
-        
-        # Save to history
-        save_run_to_history(overall_success, steps)
-        
-        # Final result
-        if overall_success:
-            log_info("Fix MyAnonamouse completed successfully")
-            return jsonify({
-                'success': True,
-                'message': 'Fix MyAnonamouse completed successfully',
-                'steps': steps
-            })
-        else:
-            log_info("Fix MyAnonamouse completed with some failures")
-            return jsonify({
-                'success': False,
-                'message': 'Fix MyAnonamouse completed with some failures',
-                'steps': steps
-            })
-            
-    except Exception as e:
-        log_info(f"Fix MyAnonamouse orchestration error: {e}")
-        return jsonify({
-            'success': False,
-            'message': f'Orchestration error: {str(e)}',
-            'steps': steps
-        })
+    return renew_sessions('Fix MyAnonamouse', renew_qb=True, renew_prowlarr=False)
+
 
 @app.route('/api/fix_prowlarr', methods=['POST'])
 def api_fix_prowlarr():
-    """Orchestrate Fix Prowlarr workflow"""
-    log_info("Fix Prowlarr orchestration started")
-    steps = []
-    overall_success = True
-    
-    try:
-        # Step 1: Clear Cookies
-        log_info("Step 1: Clear Cookies")
-        try:
-            response = api_clear_cookies()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Clear Cookies', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Clear Cookies: Success")
-            else:
-                steps.append({'name': 'Clear Cookies', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Clear Cookies: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Clear Cookies', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Clear Cookies error: {e}")
-            overall_success = False
-        
-        # Step 2: Get IPs
-        log_info("Step 2: Get IPs")
-        try:
-            response = api_get_ips()
-            data = response.get_json()
-            if data.get('external_ip') and data.get('vpn_ip') not in (None, '', 'Not Found'):
-                steps.append({'name': 'Get IPs', 'status': 'SUCCESS', 'message': f"External: {data['external_ip']}, VPN: {data['vpn_ip']}"})
-                log_info(f"✓ Get IPs: External={data['external_ip']}, VPN={data['vpn_ip']}")
-            else:
-                steps.append({'name': 'Get IPs', 'status': 'FAILED', 'message': 'Could not retrieve IPs'})
-                log_info("✗ Get IPs: Failed to retrieve")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Get IPs', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Get IPs error: {e}")
-            overall_success = False
-        
-        # Step 3: Create Prowlarr Session
-        log_info("Step 3: Create Prowlarr Session")
-        try:
-            response = api_create_prowlarr_cookie()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Create Prowlarr Session', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Create Prowlarr Session: Success")
-            else:
-                steps.append({'name': 'Create Prowlarr Session', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Create Prowlarr Session: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Create Prowlarr Session', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Create Prowlarr Session error: {e}")
-            overall_success = False
-        
-        # Step 4: Logout MAM
-        log_info("Step 4: Logout MAM")
-        try:
-            response = api_logout_mam()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Logout MAM', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Logout MAM: Success")
-            else:
-                steps.append({'name': 'Logout MAM', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Logout MAM: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Logout MAM', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Logout MAM error: {e}")
-            overall_success = False
-        
-        # Step 5: Log into Prowlarr
-        log_info("Step 5: Log into Prowlarr")
-        try:
-            response = api_prowlarr_login()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Login Prowlarr', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Login Prowlarr: Success")
-            else:
-                steps.append({'name': 'Login Prowlarr', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Login Prowlarr: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Login Prowlarr', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Login Prowlarr error: {e}")
-            overall_success = False
-        
-        # Step 6: Send Cookie to Prowlarr
-        log_info("Step 6: Send Cookie to Prowlarr")
-        try:
-            response = api_prowlarr_send_cookie()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Send Cookie to Prowlarr', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Send Cookie to Prowlarr: Success")
-            else:
-                steps.append({'name': 'Send Cookie to Prowlarr', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Send Cookie to Prowlarr: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Logout Prowlarr', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Logout Prowlarr error: {e}")
-            overall_success = False
-        
-        # Save to history
-        save_run_to_history(overall_success, steps)
-        
-        # Final result
-        if overall_success:
-            log_info("Fix Prowlarr completed successfully")
-            return jsonify({
-                'success': True,
-                'message': 'Fix Prowlarr completed successfully',
-                'steps': steps
-            })
-        else:
-            log_info("Fix Prowlarr completed with some failures")
-            return jsonify({
-                'success': False,
-                'message': 'Fix Prowlarr completed with some failures',
-                'steps': steps
-            })
-            
-    except Exception as e:
-        log_info(f"Fix Prowlarr orchestration error: {e}")
-        return jsonify({
-            'success': False,
-            'message': f'Orchestration error: {str(e)}',
-            'steps': steps
-        })
+    return renew_sessions('Fix Prowlarr', renew_qb=False, renew_prowlarr=True)
+
 
 @app.route('/api/fix_all', methods=['POST'])
 def api_fix_all():
-    """Orchestrate Fix All workflow"""
-    log_info("Fix All orchestration started")
-    steps = []
-    overall_success = True
-    
-    try:
-        failure = prepare_qbittorrent(steps)
-        if failure is not None:
-            return failure
-        
-        # Step 3: Wait 30 seconds
-        log_info("Step 3: Waiting 30 seconds...")
-        steps.append({'name': 'Wait 30 seconds', 'status': 'SUCCESS', 'message': 'Waiting for container to stabilize'})
-        time.sleep(30)
-        
-        # Step 4: Get IPs
-        log_info("Step 4: Get IPs")
-        try:
-            response = api_get_ips()
-            data = response.get_json()
-            if data.get('external_ip') and data.get('vpn_ip') not in (None, '', 'Not Found'):
-                steps.append({'name': 'Get IPs', 'status': 'SUCCESS', 'message': f"External: {data['external_ip']}, VPN: {data['vpn_ip']}"})
-                log_info(f"✓ Get IPs: External={data['external_ip']}, VPN={data['vpn_ip']}")
-            else:
-                steps.append({'name': 'Get IPs', 'status': 'FAILED', 'message': 'Could not retrieve IPs'})
-                log_info("✗ Get IPs: Failed to retrieve")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Get IPs', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Get IPs error: {e}")
-            overall_success = False
-        
-        # Step 5: Delete old sessions
-        log_info("Step 5: Delete old sessions")
-        try:
-            response = api_delete_old_sessions()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Delete Old Sessions', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Delete Old Sessions: Success")
-            else:
-                steps.append({'name': 'Delete Old Sessions', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Delete Old Sessions: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Delete Old Sessions', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Delete Old Sessions error: {e}")
-            overall_success = False
-        
-        # Step 6: Create qBittorrent Session
-        log_info("Step 6: Create qBittorrent Session")
-        try:
-            response = api_create_qbittorrent_cookie()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Create qBittorrent Session', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Create qBittorrent Session: Success")
-            else:
-                steps.append({'name': 'Create qBittorrent Session', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Create qBittorrent Session: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Create qBittorrent Session', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Create qBittorrent Session error: {e}")
-            overall_success = False
-        
-        # Step 7: Create Prowlarr Session
-        log_info("Step 7: Create Prowlarr Session")
-        try:
-            response = api_create_prowlarr_cookie()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Create Prowlarr Session', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Create Prowlarr Session: Success")
-            else:
-                steps.append({'name': 'Create Prowlarr Session', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Create Prowlarr Session: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Create Prowlarr Session', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Create Prowlarr Session error: {e}")
-            overall_success = False
-        
-        # Step 8: Logout MAM
-        log_info("Step 8: Logout MAM")
-        try:
-            response = api_logout_mam()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Logout MAM', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Logout MAM: Success")
-            else:
-                steps.append({'name': 'Logout MAM', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Logout MAM: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Logout MAM', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Logout MAM error: {e}")
-            overall_success = False
-        
-        # Step 9: Log into qBittorrent
-        log_info("Step 9: Log into qBittorrent")
-        try:
-            response = api_qbittorrent_login()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Login qBittorrent', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Login qBittorrent: Success")
-            else:
-                steps.append({'name': 'Login qBittorrent', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Login qBittorrent: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Login qBittorrent', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Login qBittorrent error: {e}")
-            overall_success = False
-        
-        # Step 10: Send Cookie to MAM
-        log_info("Step 10: Send Cookie to MAM")
-        try:
-            response = _qbittorrent_send_cookie_internal(mode='Basic Mode - Fix All')
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Send Cookie to MAM', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Send Cookie to MAM: Success")
-            else:
-                steps.append({'name': 'Send Cookie to MAM', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Send Cookie to MAM: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Send Cookie to MAM', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Send Cookie to MAM error: {e}")
-            overall_success = False
-        
-        # Step 11: Logout qBittorrent
-        log_info("Step 11: Logout qBittorrent")
-        try:
-            response = api_qbittorrent_logout()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Logout qBittorrent', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Logout qBittorrent: Success")
-            else:
-                steps.append({'name': 'Logout qBittorrent', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Logout qBittorrent: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Logout qBittorrent', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Logout qBittorrent error: {e}")
-            overall_success = False
-        
-        # Step 12: Log into Prowlarr
-        log_info("Step 12: Log into Prowlarr")
-        try:
-            response = api_prowlarr_login()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Login Prowlarr', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Login Prowlarr: Success")
-            else:
-                steps.append({'name': 'Login Prowlarr', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Login Prowlarr: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Login Prowlarr', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Login Prowlarr error: {e}")
-            overall_success = False
-        
-        # Step 13: Send Cookie to Prowlarr
-        log_info("Step 13: Send Cookie to Prowlarr")
-        try:
-            response = api_prowlarr_send_cookie()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Send Cookie to Prowlarr', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Send Cookie to Prowlarr: Success")
-            else:
-                steps.append({'name': 'Send Cookie to Prowlarr', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Send Cookie to Prowlarr: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Send Cookie to Prowlarr', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Send Cookie to Prowlarr error: {e}")
-            overall_success = False
-        
-        # Step 14: Logout Prowlarr
-        log_info("Step 14: Logout Prowlarr")
-        try:
-            response = api_prowlarr_logout()
-            data = response.get_json()
-            if data['success']:
-                steps.append({'name': 'Logout Prowlarr', 'status': 'SUCCESS', 'message': data['message']})
-                log_info("✓ Logout Prowlarr: Success")
-            else:
-                steps.append({'name': 'Logout Prowlarr', 'status': 'FAILED', 'message': data['message']})
-                log_info(f"✗ Logout Prowlarr: {data['message']}")
-                overall_success = False
-        except Exception as e:
-            steps.append({'name': 'Logout Prowlarr', 'status': 'ERROR', 'message': str(e)})
-            log_info(f"✗ Logout Prowlarr error: {e}")
-            overall_success = False
-        
-        # Save to history
-        save_run_to_history(overall_success, steps)
-        
-        # Final result
-        if overall_success:
-            log_info("Fix All completed successfully")
-            return jsonify({
-                'success': True,
-                'message': 'Fix All completed successfully',
-                'steps': steps
-            })
-        else:
-            log_info("Fix All completed with some failures")
-            return jsonify({
-                'success': False,
-                'message': 'Fix All completed with some failures',
-                'steps': steps
-            })
-            
-    except Exception as e:
-        log_info(f"Fix All orchestration error: {e}")
-        return jsonify({
-            'success': False,
-            'message': f'Orchestration error: {str(e)}',
-            'steps': steps
-        })
+    return renew_sessions('Fix All', renew_qb=True, renew_prowlarr=True)
 
-# Timer state management functions are defined earlier in the file
 
 def save_run_to_history(success, steps):
     """Save run result to history and persist to settings"""

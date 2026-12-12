@@ -67,6 +67,24 @@ docker run -d --name mamrenewarr \
 5. Enable timer toggle for automation
 6. Check "Auto-start timer on container restart" to persist
 
+### What happens when a renewal fails
+
+Basic Mode and the timer check the MAM security page for the session controls
+before interrupting qBittorrent. If MAM requires a browser check or an extra sign-in
+step, check the account in your normal browser and review the run history before
+retrying. Signing in on your PC does not sign in the container.
+
+A renewal only overwrites the saved cookie for a client when MAM returns a
+replacement. It only sends a newly created value to that client during the run.
+If the update fails after creation, check the history before retrying the send
+from Advanced Mode. A VPN restart failure stops the renewal.
+
+Automatic runs leave existing MAM account sessions alone. Review obsolete
+sessions on MAM's security page if the account approaches its session limit.
+The manual **Clear Cookies** and **Delete Old Sessions** actions have broad
+effects. Clearing removes both local values. Deletion can also sign out other
+devices on the account.
+
 ### Advanced Mode
 - Step-by-step manual control of each operation
 - Useful for testing or troubleshooting
