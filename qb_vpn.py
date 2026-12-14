@@ -85,7 +85,7 @@ def ready(settings):
     return state[1], state[3], kind
 
 
-def restart(settings, report):
+def restart(settings, report, *, expected=None, prepare=None):
     """Issue one restart, then verify the new start of that exact container."""
     if not _restart_lock.acquire(blocking=False):
         raise VpnError('A qBittorrent restart is already in progress.')
@@ -114,7 +114,11 @@ def restart(settings, report):
         if len(state) != 4 or state[0] != '/' + name:
             raise VpnError('Could not identify the configured qBittorrent container.')
         _, cid, previous, grace = state
+        if expected is not None and (cid, previous) != expected[:2]:
+            raise VpnError('Container changed before restart. No restart was sent.')
         command_wait = max(60, int(grace) + 30) if grace.isdigit() else max(210, delay)
+        if prepare is not None:
+            prepare()
         report(f'Waiting up to {command_wait}s for Docker to restart {name}.')
         started = time.monotonic()
         try:
@@ -176,11 +180,14 @@ def vpn_address(settings):
     raise VpnError('No current VPN address in the container logs. Check the VPN before renewing.')
 
 
-def send_cookie(settings):
+def send_cookie(settings, *, expected=None):
     cookie = settings.get('qbittorrent_session_cookie')
     if not isinstance(cookie, str) or cookie == '0' or not cookie or any(ord(c) < 33 or ord(c) > 126 or c in '";,\\' for c in cookie):
         raise VpnError('Create a valid qBittorrent session cookie first.')
-    cid, _, _ = ready(settings)
+    current = ready(settings)
+    if expected is not None and current != expected:
+        raise VpnError('Container changed before registration. Session remains held.')
+    cid = current[0]
     # No shell, redirects, proxy, cookie file, command-line secrets or host fallback.
     raw = _docker('exec', '-i', cid, 'curl', '-q', '-4', '--silent', '--noproxy', '*',
                   '--interface', 'if!wg0', '--connect-timeout', '8', '--max-time', '25',

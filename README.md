@@ -118,6 +118,8 @@ devices on the account.
 
 ## Configuration
 
+Hotio renewals start qBittorrent with the BitTorrent session paused. After MAM accepts the VPN address, MAMRenewARR releases the session and restores normal startup. If registration fails, correct the reported issue and use **Fix MyAnonamouse** to retry. [Requirements and recovery](DEPLOYMENT.md#hotio-renewal-hold).
+
 ### Port Configuration
 Change the application port using the `PORT` environment variable:
 ```bash

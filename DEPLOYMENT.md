@@ -8,6 +8,18 @@
 
 ## Hotio qBittorrent
 
+### Hotio renewal hold
+
+The timer, Fix All, Fix MyAnonamouse and the advanced restart use qBittorrent's session pause on Hotio. The Web API must support `start_paused`, `session_state` and `transfer/resumeSession`. Tested with qBittorrent 5.3.1. The container needs curl, jq and working loopback API access on its configured Web UI port. Keep remote authentication and WireGuard enabled. If the session is already paused or configured to start paused, the renewal stops before taking ownership.
+
+MAMRenewARR records the container ID and previous start in `/app/data/qb_startup_hold.json` before arming paused startup. It checks the replacement session and VPN, registers the seedbox and releases the session only after MAM confirms success. This preserves per-torrent stop and force flags. Unmanaged restarts outside MAMRenewARR retain normal startup behaviour.
+
+If the hold remains after an error, check the logs, VPN status, MAM policy prompts and any retry delay. Use **Fix MyAnonamouse** to retry on the same held instance. In Advanced mode, complete the qBittorrent session creation and send the cookie to MAM. Prowlarr alone cannot release the hold. Avoid Resume All.
+
+If the container was replaced or the record cannot be verified, check the active container, its pause flags and MAM registration manually. Keep transfers paused until the current VPN address is confirmed. Once verified, resume the session, restore the original startup preference and archive the stale record before running another renewal.
+
+### VPN configuration
+
 In Config, enter the exact container name (for example `hotio-qbittorrent`), its web URL and the readiness wait (default 120 seconds). Bind qBittorrent to `wg0`. Enable Hotio VPN and automatic port forwarding for PIA. If using the example mounts below, replace the source of the read-only log mount with the new profile's `data/logs` folder. Preserve the target `/app/shared/qbittorrent-logs`.
 
 MAMRenewARR allows Docker its configured stop timeout plus 30 seconds, with a minimum of 60 seconds. Without a finite stop timeout it waits at least 210 seconds. The readiness wait starts separately. A delayed Docker response never triggers a second stop or restart. The app checks the same container ID, a changed start time, the Web UI and the VPN before clearing sessions. If verification fails, check Docker and VPN logs before trying again.

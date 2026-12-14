@@ -1,5 +1,6 @@
 from flask import Flask, render_template, jsonify, request, redirect, url_for, send_from_directory
 import qb_vpn
+import qb_guard
 from mam_session import (SessionPageError, ensure_mam_login, open_session_form,
                          read_session_value, session_submit)
 import os
@@ -22,6 +23,7 @@ HISTORY_FILE = os.path.join(DATA_DIR, 'run_history.json')
 
 # Ensure data directory exists
 os.makedirs(DATA_DIR, exist_ok=True)
+session_guard = qb_guard.SessionGuard(DATA_DIR)
 
 # Configure logging with both console and file handlers
 logger = logging.getLogger(__name__)
@@ -1345,10 +1347,14 @@ def _qbittorrent_send_cookie_internal(mode='Advanced Mode'):
     if getattr(execution_context, 'mode', None) == 'Timer':
         mode = 'Timer'
     try:
-        qb_vpn.send_cookie(load_settings())
+        session_guard.register(load_settings(), log_info)
         success, message = True, 'MAM confirmed the qBittorrent seedbox update.'
     except qb_vpn.VpnError as exc:
         success, message = False, str(exc)
+    except OSError:
+        success, message = False, 'Could not update the local qBittorrent hold record.'
+    if not success and session_guard.marker.exists():
+        message += ' ' + qb_guard.RECOVERY
     (log_info if success else log_warning)(message)
     settings = load_settings()
     settings.update(last_mam_push_status='success' if success else 'failed',
@@ -1367,7 +1373,12 @@ def api_qbittorrent_send_cookie():
             mode = request.json.get('mode', mode)
     except:
         pass  # Use default mode if request extraction fails
-    return _qbittorrent_send_cookie_internal(mode)
+    if not renewal_lock.acquire(blocking=False):
+        return jsonify(success=False, message='A renewal is already running.', debug_info=[])
+    try:
+        return _qbittorrent_send_cookie_internal(mode)
+    finally:
+        renewal_lock.release()
 
 @app.route('/api/qbittorrent_logout', methods=['POST'])
 def api_qbittorrent_logout():
@@ -1406,7 +1417,7 @@ def api_qbittorrent_logout():
         })
 
 @app.route('/api/restart_qbittorrent_container', methods=['POST'])
-def api_restart_qbittorrent_container():
+def api_restart_qbittorrent_container(managed=False):
     """Restart once. Only accept a new start with a working VPN."""
     updates = []
 
@@ -1414,13 +1425,20 @@ def api_restart_qbittorrent_container():
         updates.append(message)
         log_info(message)
 
+    if not managed and not renewal_lock.acquire(blocking=False):
+        return jsonify(success=False, message='A renewal is already running.', status_updates=[])
     try:
-        name = qb_vpn.restart(load_settings(), report)
-        return jsonify(success=True, message=f'Successfully restarted {name}', status_updates=updates)
+        message = session_guard.restart(load_settings(), report)
+        return jsonify(success=True, message=message, status_updates=updates)
     except qb_vpn.VpnError as exc:
         message = str(exc)
     except Exception:
         message = 'Unexpected qBittorrent restart error. Check the configuration and Docker.'
+    finally:
+        if not managed:
+            renewal_lock.release()
+    if session_guard.marker.exists():
+        message += ' ' + qb_guard.RECOVERY
     log_error(message)
     return jsonify(success=False, message=message, status_updates=updates)
 
@@ -1943,9 +1961,8 @@ def renew_sessions(mode, *, renew_qb, renew_prowlarr, restart=True):
                 return
             if renew_qb:
                 if restart:
-                    if not step('Restart qBittorrent', api_restart_qbittorrent_container):
+                    if not step('Prepare qBittorrent', lambda: api_restart_qbittorrent_container(managed=True)):
                         return
-                    time.sleep(30)
                 qb_connected = step('Verify qBittorrent VPN', api_qbittorrent_login)
                 if not qb_connected:
                     return
@@ -1971,6 +1988,9 @@ def renew_sessions(mode, *, renew_qb, renew_prowlarr, restart=True):
         finally:
             if qb_connected:
                 step('Logout qBittorrent', api_qbittorrent_logout)
+        if renew_qb and session_guard.marker.exists():
+            log_error(qb_guard.RECOVERY)
+            steps.append(dict(name='qBittorrent session held', status='FAILED', message=qb_guard.RECOVERY))
         ok = all(s['status'] == 'SUCCESS' for s in steps)
         save_run_to_history(ok, steps)
         message = (mode + ' completed successfully' if ok else

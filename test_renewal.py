@@ -137,6 +137,20 @@ class RenewalTests(unittest.TestCase):
         self.open_form.assert_not_called()
         self.handlers['api_restart_qbittorrent_container'].assert_not_called()
 
+    def test_registration_failure_is_visible_in_timer_history(self):
+        self.handlers['_qbittorrent_send_cookie_internal'].return_value = self.fail
+        with patch.object(service, 'session_guard') as guard:
+            guard.marker.exists.return_value = True
+            result = service.run_fix_all_as_timer().get_json()
+        self.assertFalse(result['success'])
+        self.assertIn('Fix MyAnonamouse', result['steps'][-1]['message'])
+        self.assertIn('session held', self.history.call_args.args[1][-1]['name'])
+
+    def test_standalone_send_does_not_overlap_timer(self):
+        with service.renewal_lock:
+            self.assertFalse(service.api_qbittorrent_send_cookie().get_json()['success'])
+        self.handlers['_qbittorrent_send_cookie_internal'].assert_not_called()
+
     def test_stale_prowlarr_value_never_pushed_during_partial_run(self):
         self.handlers['api_create_prowlarr_cookie'].return_value = self.fail
         self.assertFalse(service.api_fix_all().get_json()['success'])
